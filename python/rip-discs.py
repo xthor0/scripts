@@ -88,12 +88,42 @@ def seconds(text):
     return total
 
 
-def parse_info(text):
-    """Turn makemkvcon's robot output into (disc name, {title number: details})."""
-    names, titles = {}, {}
+class Scan:
+    """What makemkvcon info said about the disc."""
+    def __init__(self, name, titles, label="", messages=(), skipped=(), code=0, minimum=0, log=""):
+        self.name, self.titles, self.label, self.code = name, titles, label, code
+        self.messages, self.skipped, self.minimum, self.log = list(messages), list(skipped), minimum, log
+
+    def why_empty(self):
+        """Explain a scan that found no titles, in a few words."""
+        if self.skipped:
+            longest = max(self.skipped)
+            return (f"MakeMKV skipped all {len(self.skipped)} titles as shorter than {self.minimum // 60} min; "
+                    f"the longest is {longest // 60} min {longest % 60} s. Is this a bonus disc?")
+        last = self.messages[-1] if self.messages else f"no output, exit code {self.code}"
+        return f"MakeMKV found no titles: {last}"
+
+
+def parse_info(text, device=""):
+    """Turn makemkvcon's robot output into a Scan."""
+    names, titles, label, messages, skipped, floor = {}, {}, "", [], [], 0
     wanted = {8: "chapters", 9: "length", 11: "bytes", 16: "source", 27: "file"}
     for line in text.splitlines():
-        if line.startswith("CINFO:"):
+        if line.startswith("DRV:"):
+            drive = fields(line)
+            if len(drive) > 6 and drive[5] and (drive[6] == device or not label):
+                label = drive[5]
+        elif line.startswith("MSG:"):
+            message = fields(line)
+            if message[:1] == ["3025"]:   # "title N is shorter than the minimum and was skipped"
+                try:
+                    skipped.append(int(message[-2]))
+                    floor = int(message[-1])
+                except (IndexError, ValueError):
+                    pass
+            elif len(message) > 3:
+                messages.append(message[3])
+        elif line.startswith("CINFO:"):
             code, _, value = fields(line)[:3]
             names[int(code)] = value
         elif line.startswith("TINFO:"):
@@ -107,7 +137,8 @@ def parse_info(text):
             number, _, code, _, value = fields(line)[:5]
             if int(code) == 19 and int(number) in titles and not titles[int(number)]["size"]:
                 titles[int(number)]["size"] = value
-    return names.get(2) or names.get(30) or names.get(32) or "Unknown disc", titles
+    name = names.get(2) or names.get(30) or names.get(32) or label or "Unknown disc"
+    return Scan(name, titles, label, messages, skipped, minimum=floor)
 
 
 def choose(titles):
@@ -141,7 +172,31 @@ def scan(args):
         minimum = 120
     result = subprocess.run([args.makemkvcon, "-r", f"--minlength={minimum}", "info", f"dev:{args.device}"],
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    return minimum, parse_info(result.stdout.decode("utf-8", "replace"))
+    text = result.stdout.decode("utf-8", "replace")
+    found = parse_info(text, args.device)
+    found.code, found.requested = result.returncode, minimum
+    found.minimum = found.minimum or minimum     # the minimum MakeMKV says it used
+    # Keep the whole of MakeMKV's answer, so a scan that goes wrong can be looked at afterwards.
+    try:
+        os.makedirs(args.work_dir, exist_ok=True)
+        found.log = os.path.join(args.work_dir, "last-scan.txt")
+        with open(found.log, "w", encoding="utf-8") as f:
+            f.write(text)
+    except OSError:
+        found.log = ""
+    return found
+
+
+def show_messages(found):
+    """Print what MakeMKV said, for when a scan didn't give a usable title."""
+    say(f"MakeMKV's messages (disc label {found.label or 'unknown'}, exit code {found.code}):")
+    for message in found.messages:
+        say("  " + message)
+    if found.skipped:
+        say(f"  ...and {len(found.skipped)} titles skipped as shorter than {found.minimum} s "
+            f"(longest {max(found.skipped)} s)")
+    if found.log:
+        say(f"Full output: {found.log}")
 
 
 def folder_name(disc, title):
@@ -234,11 +289,16 @@ def unused(path, *others):
 
 def process_disc(args, jobs):
     """Rip the disc in the drive. Returns True if a rip was completed."""
-    minimum, (disc, titles) = scan(args)
+    found = scan(args)
+    minimum, disc, titles = found.requested, found.name, found.titles
     number, reason = (args.title, "you chose it") if args.title is not None else choose(titles)
     if number not in titles:
         for n in sorted(titles):
             say("  " + describe(n, titles[n]))
+        if not titles:
+            show_messages(found)
+            notify(f"{disc}: not ripped. {found.why_empty()}")
+            return False
         why = reason if number is None else f"there is no title {number}"
         notify(f"{disc}: not ripped, {why}. Run --list, then --once --title N.")
         return False
@@ -292,10 +352,15 @@ def main():
     if subprocess.run(["pgrep", "-x", "makemkv|makemkvcon"], stdout=subprocess.DEVNULL).returncode == 0:
         sys.exit("MakeMKV is already running. Let it finish and close it first.")
     if args.list:
-        _, (disc, titles) = scan(args)
+        found = scan(args)
+        disc, titles = found.name, found.titles
         print(disc)
         for n in sorted(titles):
             print("  " + describe(n, titles[n]))
+        if not titles:
+            show_messages(found)
+            print(found.why_empty())
+            return
         number, reason = choose(titles)
         print(f"Would rip title {number}: {reason}" if number is not None else f"Would not guess: {reason}")
         return
