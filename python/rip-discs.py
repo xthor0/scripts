@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 """Rip a stack of Blu-ray / UHD discs with MakeMKV, one after another.
 
-Put in a disc. The main movie is ripped to local disk, the disc is ejected, and
-a Pushover message says it's time to swap. Finished rips are copied to the
-destination in the background and checked, while the next disc is being ripped.
+Put in a disc. The main movie is ripped to a folder in --work-dir, the disc is
+ejected, and a Pushover message says it's time to swap. The rip stays there. 4K
+movies are also copied into the Plex folder in the background, then read back
+and compared, while the next disc is being ripped.
 
-  rip-discs.py /path/to/nas/rips              # keep going until Ctrl-C
-  rip-discs.py /path/to/nas/rips --once       # one disc, then stop
-  rip-discs.py --list                         # show the disc's titles, rip nothing
-  rip-discs.py /path/to/nas/rips --once --title 3    # choose the title yourself
-  rip-discs.py --test-notify                  # check that Pushover works
+  rip-discs.py /path/to/4k-Movies --work-dir /path/to/rips   # until Ctrl-C
+  rip-discs.py /path/to/4k-Movies --once         # one disc, then stop
+  rip-discs.py --list                            # show the disc's titles, rip nothing
+  rip-discs.py /path/to/4k-Movies --once --title 3    # choose the title yourself
+  rip-discs.py /path/to/4k-Movies --once --name "Title (Year)"   # name it yourself
+  rip-discs.py --test-notify                     # check that Pushover works
+
+A 4K movie takes the name of the copy already in the Plex folder, as .mkv. If
+there isn't exactly one match, it isn't ripped until you give --name. Nothing in
+the Plex folder is ever overwritten or deleted.
 
 When it can't tell which title is the movie it doesn't guess: it tells you and
 ejects the disc. Close the MakeMKV app first; both can't use the drive at once.
@@ -18,12 +24,14 @@ Pushover keys go in ~/.pushover-api-keys (chmod 600), never in this file:
   apitoken=...
   usertoken=...
 
-Linux only. Needs Python 3.8+, MakeMKV and eject.
+Linux only. Needs Python 3.8+ and MakeMKV, either installed normally or as the
+Flathub flatpak com.makemkv.MakeMKV.
 """
 import argparse
 import csv
 import fcntl
 import hashlib
+import mmap
 import os
 import queue
 import re
@@ -37,6 +45,8 @@ import urllib.request
 
 KEY_FILE = os.path.expanduser("~/.pushover-api-keys")
 CDROM_DRIVE_STATUS, DISC_READY = 0x5326, 4
+CDROM_LOCKDOOR, CDROMEJECT = 0x5329, 0x5309
+FLATPAK_APP = "com.makemkv.MakeMKV"
 MIN_SECONDS = 45 * 60       # shorter titles are extras
 SAME_LENGTH = 0.02          # titles this close in length could each be the movie
 MAX_LONG_TITLES = 10        # more unmarked titles than this that are movie-length: likely fake playlists
@@ -74,8 +84,25 @@ def disc_ready(device):
 
 
 def eject(device):
-    if subprocess.run(["eject", device], stderr=subprocess.DEVNULL).returncode:
-        say("Couldn't eject the disc; take it out by hand")
+    try:
+        fd = os.open(device, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            fcntl.ioctl(fd, CDROM_LOCKDOOR, 0)
+            fcntl.ioctl(fd, CDROMEJECT, 0)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        say(f"Couldn't eject the disc ({e.strerror}); take it out by hand")
+
+
+def makemkv_command(args):
+    """How to start makemkvcon: --makemkvcon, else the one on PATH, else the flatpak."""
+    if args.makemkvcon:
+        return [args.makemkvcon]
+    if shutil.which("makemkvcon"):
+        return ["makemkvcon"]
+    # The sandbox can't see the work folder unless it is let in.
+    return ["flatpak", "run", f"--filesystem={args.work_dir}", "--command=makemkvcon", FLATPAK_APP]
 
 
 def fields(line):
@@ -101,6 +128,9 @@ class Scan:
             longest = max(self.skipped)
             return (f"MakeMKV skipped all {len(self.skipped)} titles as shorter than {self.minimum // 60} min; "
                     f"the longest is {longest // 60} min {longest % 60} s. Is this a bonus disc?")
+        for message in self.messages:
+            if "key is unknown" in message:     # the useful one; "Failed to open disc" comes after it
+                return f"MakeMKV can't decrypt it yet: {message}"
         last = self.messages[-1] if self.messages else f"no output, exit code {self.code}"
         return f"MakeMKV found no titles: {last}"
 
@@ -179,7 +209,7 @@ def scan(args):
     minimum = 120 if args.list else MIN_SECONDS
     if args.title is not None:
         minimum = 120
-    result = subprocess.run([args.makemkvcon, "-r", f"--minlength={minimum}", "info", f"dev:{args.device}"],
+    result = subprocess.run(makemkv_command(args) + ["-r", f"--minlength={minimum}", "info", f"dev:{args.device}"],
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     text = result.stdout.decode("utf-8", "replace")
     found = parse_info(text, args.device)
@@ -222,8 +252,8 @@ def rip(args, minimum, number, title, folder):
     """Rip one title into folder. Returns (path or None, what went wrong or '')."""
     os.makedirs(folder)
     log_path = folder + ".log"
-    cmd = [args.makemkvcon, "-r", "--progress=-same", f"--minlength={minimum}", "mkv", f"dev:{args.device}",
-           str(number), folder]
+    cmd = makemkv_command(args) + ["-r", "--progress=-same", f"--minlength={minimum}", "mkv", f"dev:{args.device}",
+                                   str(number), folder]
     started, shown, errors, last = time.monotonic(), 0, 0, ""
     with open(log_path, "w", encoding="utf-8") as log:
         process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -250,29 +280,66 @@ def rip(args, minimum, number, title, folder):
     return files[0], f"{errors} error message(s), see {log_path}" if errors else ""
 
 
-def file_hash(path):
+def match_key(name):
+    """A movie name without case, punctuation, year or 4K, for comparing names."""
+    name = re.sub(r"\s*\(\d{4}\)\s*$", "", name.replace("_", " "))
+    name = re.sub(r"\b(4k|uhd|ultra hd|blu-?ray)\b", " ", name, flags=re.I)
+    return re.sub(r"[\W_]+", "", name.replace("&", "and")).lower()
+
+
+def plex_name(folder, names):
+    """Find the "Title (Year)" already in folder for this disc. Returns (name or None, why not)."""
+    stems = {os.path.splitext(f)[0] for f in os.listdir(folder) if not f.startswith(".")}
+    stems = {stem for stem in stems if re.search(r"\(\d{4}\)$", stem)}
+    for wanted in filter(None, map(match_key, names)):
+        matches = sorted(stem for stem in stems if match_key(stem) == wanted)
+        if len(matches) == 1:
+            return matches[0], ""
+        if matches:
+            return None, f"it could be any of: {', '.join(matches)}"
+    return None, "no movie by that name is in the Plex folder"
+
+
+def server_hash(path):
+    """Hash a file as the server has it: O_DIRECT skips this machine's cache."""
     digest = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(CHUNK), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+    try:
+        with mmap.mmap(-1, CHUNK) as buffer, memoryview(buffer) as view:
+            while True:
+                count = os.readv(fd, [view])
+                if not count:
+                    return digest.hexdigest()
+                with view[:count] as part:
+                    digest.update(part)
+    finally:
+        os.close(fd)
+
+
+def partial_path(destination):
+    return os.path.join(os.path.dirname(destination), f".{os.path.basename(destination)}.part")
+
+
+def taken(destination):
+    """The file that is in the way of a copy, or ''."""
+    return next((p for p in (destination, partial_path(destination)) if os.path.lexists(p)), "")
 
 
 def deliver(source, destination):
-    """Copy a finished rip to the destination, read it back, then remove the local copy."""
-    os.makedirs(os.path.dirname(destination), exist_ok=True)
-    if os.path.exists(destination):
-        raise OSError(f"{destination} already exists")
-    partial, digest = destination + ".part", hashlib.sha256()
-    with open(source, "rb") as src, open(partial, "wb") as dst:
+    """Copy a finished rip under a hidden name, read it back, then give it its real name."""
+    if taken(destination):
+        raise OSError(f"{taken(destination)} already exists")
+    partial, digest = partial_path(destination), hashlib.sha256()
+    with open(source, "rb") as src, open(partial, "xb") as dst:
         for block in iter(lambda: src.read(CHUNK), b""):
             digest.update(block)
             dst.write(block)
-    if file_hash(partial) != digest.hexdigest():
-        raise OSError("the copy doesn't match the original")
-    os.rename(partial, destination)
-    os.remove(source)
-    os.rmdir(os.path.dirname(source))
+        dst.flush()
+        os.fsync(dst.fileno())
+    if server_hash(partial) != digest.hexdigest():
+        raise OSError(f"the copy doesn't match the original; the bad copy is {partial}")
+    os.link(partial, destination)       # unlike rename, this fails if the name is taken
+    os.unlink(partial)
 
 
 def copier(jobs, failures):
@@ -282,9 +349,9 @@ def copier(jobs, failures):
             if job is None:
                 return
             source, destination = job
-            say(f"Copying {os.path.basename(destination)} to the destination in the background")
+            say(f"Copying {os.path.basename(destination)} to the Plex folder in the background")
             deliver(source, destination)
-            notify(f"Copied and checked: {os.path.basename(os.path.dirname(destination))}", quiet=True)
+            notify(f"Copied and checked: {os.path.basename(destination)}", quiet=True)
         except Exception as e:  # keep delivering later rips whatever happens to this one
             failures.append(source)
             notify(f"Copy failed, but the rip is safe in {os.path.dirname(source)}. {e}")
@@ -317,20 +384,31 @@ def process_disc(args, jobs):
         return False
     title = titles[number]
     say(f"{disc}: {describe(number, title)} ({reason})")
-    if shutil.disk_usage(args.work_dir).free < title["bytes"] + SPARE_BYTES and jobs.unfinished_tasks:
-        say("Waiting for earlier copies to finish, to free up disk space")
-        jobs.join()
+    destination = None
+    if title["size"].startswith("3840x"):
+        movie, why = (args.name, "") if args.name else plex_name(args.destination, [disc, found.label])
+        if not movie:
+            notify(f"{disc}: not ripped, {why}. Run with --once --name \"Title (Year)\".")
+            return False
+        destination = os.path.join(args.destination, movie + ".mkv")
+        if taken(destination):
+            notify(f"{disc}: not ripped, {taken(destination)} already exists.")
+            return False
+        say(f"Will be copied to {destination}")
+    else:
+        say("Not 4K, so it won't be copied to the Plex folder")
     if shutil.disk_usage(args.work_dir).free < title["bytes"] + SPARE_BYTES:
         notify(f"{disc}: not ripped, {args.work_dir} is too full.")
         return False
-    name = unused(folder_name(disc, title), args.work_dir, args.destination)
+    name = unused(folder_name(disc, title), args.work_dir)
     started = time.monotonic()
     path, problem = rip(args, minimum, number, title, os.path.join(args.work_dir, name))
     if not path:
         notify(f"{name}: RIP FAILED. {problem}")
         return False
     took = int((time.monotonic() - started) / 60)
-    jobs.put((path, os.path.join(args.destination, name, os.path.basename(path))))
+    if destination:
+        jobs.put((path, destination))
     warning = f" But check it: {problem}." if problem else ""
     notify(f"{name} is ripped ({os.path.getsize(path) / 1e9:.0f} GB, {took} min).{warning} Ready for the next disc.")
     return True
@@ -338,21 +416,24 @@ def process_disc(args, jobs):
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("destination", nargs="?", help="folder for finished rips, such as a mounted NAS share")
-    parser.add_argument("--work-dir", default="~/Videos/ripping", help="local disk space to rip to (default: %(default)s)")
+    parser.add_argument("destination", nargs="?", help="Plex folder that 4K movies are copied into")
+    parser.add_argument("--work-dir", default="~/Videos/ripping", help="folder to rip to; rips stay there (default: %(default)s)")
     parser.add_argument("--device", default="/dev/sr0", help="disc drive (default: %(default)s)")
     parser.add_argument("--title", type=int, metavar="N", help="rip this title number; only with --once")
+    parser.add_argument("--name", metavar="TITLE", help='name for the Plex copy, as "Title (Year)"; only with --once')
     parser.add_argument("--once", action="store_true", help="stop after one disc")
     parser.add_argument("--no-eject", action="store_true", help="leave the disc in; only with --once")
     parser.add_argument("--list", action="store_true", help="show the disc's titles, then exit")
     parser.add_argument("--test-notify", action="store_true", help="send a test message, then exit")
-    parser.add_argument("--makemkvcon", default="makemkvcon", help=argparse.SUPPRESS)
+    parser.add_argument("--makemkvcon", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not (args.list or args.test_notify):
         if not args.destination or not os.path.isdir(args.destination):
             parser.error("give an existing destination folder; is the NAS mounted?")
-        if (args.title is not None or args.no_eject) and not args.once:
-            parser.error("--title and --no-eject only work with --once")
+        if (args.title is not None or args.name or args.no_eject) and not args.once:
+            parser.error("--title, --name and --no-eject only work with --once")
+        if args.name and not re.fullmatch(r"[^./][^/]* \(\d{4}\)", args.name):
+            parser.error('--name must look like "Title (Year)"')
         args.destination = os.path.abspath(args.destination)
     args.work_dir = os.path.abspath(os.path.expanduser(args.work_dir))
     return args
@@ -364,6 +445,7 @@ def main():
         sys.exit(0 if notify("Test message: Pushover is working.") else 1)
     if subprocess.run(["pgrep", "-x", "makemkv|makemkvcon"], stdout=subprocess.DEVNULL).returncode == 0:
         sys.exit("MakeMKV is already running. Let it finish and close it first.")
+    os.makedirs(args.work_dir, exist_ok=True)
     if args.list:
         found = scan(args)
         disc, titles = found.name, found.titles
@@ -378,7 +460,6 @@ def main():
         print(f"Would rip title {number}: {reason}" if number is not None else f"Would not guess: {reason}")
         return
 
-    os.makedirs(args.work_dir, exist_ok=True)
     jobs, failures, ok = queue.Queue(), [], True
     worker = threading.Thread(target=copier, args=(jobs, failures), daemon=True)
     worker.start()
@@ -403,12 +484,12 @@ def main():
         print()
         say("Stopping. An unfinished rip stays in " + args.work_dir)
     if jobs.unfinished_tasks:
-        say("Waiting for copies to finish (Ctrl-C to leave them on local disk)")
+        say("Waiting for copies to finish (Ctrl-C to stop them; the rips are kept)")
     try:
         jobs.put(None)
         worker.join()
     except KeyboardInterrupt:
-        sys.exit("\nStopped. Rips that weren't copied are in " + args.work_dir)
+        sys.exit("\nStopped. An unfinished copy is hidden in the Plex folder as .part; the rips are in " + args.work_dir)
     sys.exit(0 if ok and not failures else 1)
 
 
