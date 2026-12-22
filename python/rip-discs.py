@@ -39,6 +39,7 @@ KEY_FILE = os.path.expanduser("~/.pushover-api-keys")
 CDROM_DRIVE_STATUS, DISC_READY = 0x5326, 4
 MIN_SECONDS = 45 * 60       # shorter titles are extras
 SAME_LENGTH = 0.02          # titles this close in length could each be the movie
+MAX_LONG_TITLES = 10        # more unmarked titles than this that are movie-length: likely fake playlists
 SPARE_BYTES = 10 * 10**9
 CHUNK = 8 * 1024 * 1024
 
@@ -129,7 +130,8 @@ def parse_info(text, device=""):
         elif line.startswith("TINFO:"):
             number, code, _, value = fields(line)[:4]
             title = titles.setdefault(int(number), {"chapters": 0, "length": 0, "bytes": 0, "source": "",
-                                                    "file": "", "size": ""})
+                                                    "file": "", "size": "", "text": ""})
+            title["text"] += value + "\n"     # every field, to look for the main-feature marker in
             key = wanted.get(int(code))
             if key:
                 title[key] = seconds(value) if key == "length" else int(value) if key in ("chapters", "bytes") else value
@@ -143,12 +145,19 @@ def parse_info(text, device=""):
 
 def choose(titles):
     """Return (title number, reason). The number is None when it isn't clear."""
-    marked = [n for n, t in titles.items() if "FPL_MainFeature" in t["file"] + t["source"]]
+    # MakeMKV marks the main feature when Java can run the disc's menus.
+    marked = [n for n, t in titles.items() if "FPL_MainFeature" in t["text"]]
     if len(marked) == 1:
-        return marked[0], "MakeMKV identified it as the main movie"
+        return marked[0], "MakeMKV marked it as the main feature"
+    if marked:
+        return None, f"titles {', '.join(map(str, sorted(marked)))} are all marked as the main feature"
     movies = {n: t for n, t in titles.items() if t["length"] >= MIN_SECONDS}
     if not movies:
         return None, "no title is long enough to be a movie"
+    # Discs like John Wick hide the movie among hundreds of fake playlists; length can't tell them apart.
+    if len(movies) > MAX_LONG_TITLES:
+        return None, (f"{len(movies)} titles are long enough to be the movie and none is marked as the main "
+                      "feature, so the disc may hide it among fake playlists. Look up the right playlist")
     # Discs often hold a second copy of the movie with no chapters.
     movies = {n: t for n, t in movies.items() if t["chapters"] > 1} or movies
     best = max(movies, key=lambda n: movies[n]["length"])
@@ -176,11 +185,15 @@ def scan(args):
     found = parse_info(text, args.device)
     found.code, found.requested = result.returncode, minimum
     found.minimum = found.minimum or minimum     # the minimum MakeMKV says it used
-    # Keep the whole of MakeMKV's answer, so a scan that goes wrong can be looked at afterwards.
+    # Keep every scan whole, so the choice of title can be checked afterwards. The minimum length goes
+    # in the header because title numbers depend on it.
     try:
-        os.makedirs(args.work_dir, exist_ok=True)
-        found.log = os.path.join(args.work_dir, "last-scan.txt")
+        folder = os.path.join(args.work_dir, "scans")
+        os.makedirs(folder, exist_ok=True)
+        name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", found.name)
+        found.log = os.path.join(folder, f"{time.strftime('%Y-%m-%d %H%M%S')} {name}.txt")
         with open(found.log, "w", encoding="utf-8") as f:
+            f.write(f"# makemkvcon -r --minlength={minimum} info dev:{args.device}  (exit code {result.returncode})\n")
             f.write(text)
     except OSError:
         found.log = ""
