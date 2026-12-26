@@ -16,9 +16,14 @@ and compared, while the next disc is being ripped.
 The movie is looked up on TMDB by the disc's title and running time, and the
 folder, the file and the Plex copy are named "Title (Year)" from that. If there
 is no clear match it is still ripped, under the disc's own title, but not copied
-to Plex. --name overrides the lookup. Nothing in the Plex folder is ever
-overwritten or deleted: if the movie is already there, or in a subfolder, only
-the copy is skipped.
+to Plex. --name overrides the lookup. If the movie is already in the Plex folder
+or a subfolder, only the copy is skipped.
+
+The exception is files listed in ~/.rip-discs-replace.tsv, as size in bytes,
+length in minutes, file name and "Title (Year)", separated by tabs. Once the new
+copy has been checked, the old file is DELETED. That only happens if its size
+still matches and the disc is the same length. Nothing else is ever overwritten
+or deleted.
 
 When it can't tell which title is the movie it doesn't guess: it tells you and
 ejects the disc. Close the MakeMKV app first; both can't use the drive at once.
@@ -52,6 +57,7 @@ import urllib.request
 
 KEY_FILE = os.path.expanduser("~/.pushover-api-keys")
 TMDB_KEY_FILE = os.path.expanduser("~/.tmdb-api-key")
+REPLACE_FILE = os.path.expanduser("~/.rip-discs-replace.tsv")
 CDROM_DRIVE_STATUS, DISC_READY = 0x5326, 4
 CDROM_LOCKDOOR, CDROMEJECT = 0x5329, 0x5309
 FLATPAK_APP = "com.makemkv.MakeMKV"
@@ -408,11 +414,43 @@ def taken(destination):
     return next((p for p in (destination, partial_path(destination)) if os.path.lexists(p)), "")
 
 
+def same_movie(name, movie):
+    """Whether two "Title (Year)" names are the same movie, however they're punctuated."""
+    name = re.sub(r"\s*\{[^}]*\}", "", name).strip()     # without Plex tags like {edition-IMAX}
+    return name[-6:] == movie[-6:] and "".join(words(name)) == "".join(words(movie))
+
+
+def to_replace(folder, movie, length):
+    """The listed old file this movie may replace. Returns ((path, size) or None, why not or '')."""
+    try:
+        with open(REPLACE_FILE, encoding="utf-8") as f:
+            rows = [line.rstrip("\n").split("\t") for line in f if line.strip() and not line.startswith("#")]
+        listed = [(int(size), float(minutes), name, title) for size, minutes, name, title in rows]
+    except FileNotFoundError:
+        return None, ""
+    except (OSError, ValueError) as e:
+        return None, f"{REPLACE_FILE} can't be read ({type(e).__name__})"
+    found = []
+    for size, minutes, name, title in listed:
+        path = os.path.join(folder, name)
+        if not (same_movie(os.path.splitext(name)[0], movie) or same_movie(title, movie)):
+            continue
+        if os.path.basename(name) == name and unchanged(path, size):
+            found.append((path, size, minutes))
+    if len(found) > 1:
+        return None, "more than one listed file could be the old copy"
+    if found and abs(found[0][2] * 60 - length) > 180:
+        return None, (f"the old copy is a different cut ({found[0][2]:.0f} min, this one is {length / 60:.0f}): "
+                      f"{found[0][0]}")
+    return (found[0][:2], "") if found else (None, "")
+
+
+def unchanged(path, size):
+    return os.path.isfile(path) and not os.path.islink(path) and os.path.getsize(path) == size
+
+
 def in_subfolder(folder, movie):
-    """The video of this "Title (Year)" in a subfolder of folder, however it's punctuated, or ''."""
-    def same(name):
-        name = re.sub(r"\s*\{[^}]*\}", "", name).strip()     # without Plex tags like {edition-IMAX}
-        return name[-6:] == movie[-6:] and "".join(words(name)) == "".join(words(movie))
+    """The video of this "Title (Year)" in a subfolder of folder, or ''."""
     for sub in sorted(os.listdir(folder)):
         path = os.path.join(folder, sub)
         if sub.startswith(".") or not os.path.isdir(path):
@@ -422,15 +460,19 @@ def in_subfolder(folder, movie):
         except OSError:
             continue
         for stem, ext in map(os.path.splitext, files):
-            if ext.lower() in VIDEO_TYPES and not stem.startswith(".") and (same(sub) or same(stem)):
+            if ext.lower() in VIDEO_TYPES and not stem.startswith(".") and (
+                    same_movie(sub, movie) or same_movie(stem, movie)):
                 return os.path.join(path, stem + ext)
     return ""
 
 
-def deliver(source, destination):
-    """Copy a finished rip under a hidden name, read it back, then give it its real name."""
-    if taken(destination):
-        raise OSError(f"{taken(destination)} already exists")
+def deliver(source, destination, old=None):
+    """Copy a finished rip under a hidden name, read it back, then give it its real name.
+
+    old is the (path, size) of a file to delete once that's done, or None."""
+    in_the_way = taken(destination)
+    if in_the_way and not (old and in_the_way == old[0]):
+        raise OSError(f"{in_the_way} already exists")
     partial, digest = partial_path(destination), hashlib.sha256()
     with open(source, "rb") as src, open(partial, "xb") as dst:
         for block in iter(lambda: src.read(CHUNK), b""):
@@ -440,8 +482,15 @@ def deliver(source, destination):
         os.fsync(dst.fileno())
     if server_hash(partial) != digest.hexdigest():
         raise OSError(f"the copy doesn't match the original; the bad copy is {partial}")
+    if old and not unchanged(*old):
+        raise OSError(f"{old[0]} has changed, so it wasn't replaced; the new copy is {partial}")
+    if old and old[0] == destination:
+        os.replace(partial, destination)
+        return
     os.link(partial, destination)       # unlike rename, this fails if the name is taken
     os.unlink(partial)
+    if old:
+        os.unlink(old[0])
 
 
 def copier(jobs, failures):
@@ -450,10 +499,11 @@ def copier(jobs, failures):
         try:
             if job is None:
                 return
-            source, destination = job
+            source, destination, old = job
             say(f"Copying {os.path.basename(destination)} to the Plex folder in the background")
-            deliver(source, destination)
-            notify(f"Copied and checked: {os.path.basename(destination)}", quiet=True)
+            deliver(source, destination, old)
+            replaced = f". Deleted the old copy, {os.path.basename(old[0])} ({old[1] / 1e9:.1f} GB)" if old else ""
+            notify(f"Copied and checked: {os.path.basename(destination)}{replaced}", quiet=True)
         except Exception as e:  # keep delivering later rips whatever happens to this one
             failures.append(source)
             notify(f"Copy failed, but the rip is safe in {os.path.dirname(source)}. {e}")
@@ -488,17 +538,21 @@ def process_disc(args, jobs):
     say(f"{disc}: {describe(number, title)} ({reason})")
     movie, why = (args.name, "") if args.name else find_movie([disc, found.label], title["length"])
     say(f"This is {movie}" if movie else f"Using the disc's own title: {why}")
-    destination, not_copied = None, ""
+    destination, old, not_copied = None, None, ""
     if not title["size"].startswith("3840x"):
         say("Not 4K, so it won't be copied to the Plex folder")
     elif movie:
         destination = os.path.join(args.destination, movie + ".mkv")
-        existing = taken(destination) or in_subfolder(args.destination, movie)
-        if existing:
-            why, destination = f"{existing} already exists", None
+        old, problem = to_replace(args.destination, movie, title["length"])
+        existing = taken(destination)
+        if old and existing == old[0]:
+            existing = next((p for p in [partial_path(destination)] if os.path.lexists(p)), "")
+        existing = existing or in_subfolder(args.destination, movie)
+        if problem or existing:
+            why, destination, old = problem or f"{existing} already exists", None, None
     if title["size"].startswith("3840x"):
         if destination:
-            say(f"Will be copied to {destination}")
+            say(f"Will be copied to {destination}" + (f", replacing {os.path.basename(old[0])}" if old else ""))
         else:
             not_copied = f" Not copied to Plex: {why}."
             say(f"Ripping it anyway.{not_copied}")
@@ -517,7 +571,7 @@ def process_disc(args, jobs):
         path = named
     took = int((time.monotonic() - started) / 60)
     if destination:
-        jobs.put((path, destination))
+        jobs.put((path, destination, old))
     warning = f" But check it: {problem}." if problem else ""
     notify(f"{name} is ripped ({os.path.getsize(path) / 1e9:.0f} GB, {took} min).{warning}{not_copied} Ready for the next disc.")
     return True
