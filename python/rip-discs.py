@@ -17,7 +17,8 @@ The movie is looked up on TMDB by the disc's title and running time, and the
 folder, the file and the Plex copy are named "Title (Year)" from that. If there
 is no clear match it is still ripped, under the disc's own title, but not copied
 to Plex. --name overrides the lookup. Nothing in the Plex folder is ever
-overwritten or deleted: if the movie is already there, only the copy is skipped.
+overwritten or deleted: if the movie is already there, or in a subfolder, only
+the copy is skipped.
 
 When it can't tell which title is the movie it doesn't guess: it tells you and
 ejects the disc. Close the MakeMKV app first; both can't use the drive at once.
@@ -58,6 +59,7 @@ MIN_SECONDS = 45 * 60       # shorter titles are extras
 SAME_LENGTH = 0.02          # titles this close in length could each be the movie
 MAX_LONG_TITLES = 10        # more unmarked titles than this that are movie-length: likely fake playlists
 SPARE_BYTES = 10 * 10**9
+VIDEO_TYPES = (".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts")
 CHUNK = 8 * 1024 * 1024
 
 
@@ -406,6 +408,25 @@ def taken(destination):
     return next((p for p in (destination, partial_path(destination)) if os.path.lexists(p)), "")
 
 
+def in_subfolder(folder, movie):
+    """The video of this "Title (Year)" in a subfolder of folder, however it's punctuated, or ''."""
+    def same(name):
+        name = re.sub(r"\s*\{[^}]*\}", "", name).strip()     # without Plex tags like {edition-IMAX}
+        return name[-6:] == movie[-6:] and "".join(words(name)) == "".join(words(movie))
+    for sub in sorted(os.listdir(folder)):
+        path = os.path.join(folder, sub)
+        if sub.startswith(".") or not os.path.isdir(path):
+            continue
+        try:
+            files = sorted(os.listdir(path))
+        except OSError:
+            continue
+        for stem, ext in map(os.path.splitext, files):
+            if ext.lower() in VIDEO_TYPES and not stem.startswith(".") and (same(sub) or same(stem)):
+                return os.path.join(path, stem + ext)
+    return ""
+
+
 def deliver(source, destination):
     """Copy a finished rip under a hidden name, read it back, then give it its real name."""
     if taken(destination):
@@ -472,8 +493,9 @@ def process_disc(args, jobs):
         say("Not 4K, so it won't be copied to the Plex folder")
     elif movie:
         destination = os.path.join(args.destination, movie + ".mkv")
-        if taken(destination):
-            why, destination = f"{taken(destination)} already exists", None
+        existing = taken(destination) or in_subfolder(args.destination, movie)
+        if existing:
+            why, destination = f"{existing} already exists", None
     if title["size"].startswith("3840x"):
         if destination:
             say(f"Will be copied to {destination}")
