@@ -25,7 +25,9 @@ copy has been checked, the old file is DELETED. That only happens if its size
 still matches and the disc is the same length. Nothing else is ever overwritten
 or deleted.
 
-When it can't tell which title is the movie it doesn't guess: it tells you and
+Some discs hold the same movie several times with the on-screen text in different
+languages. It takes the lowest playlist number, usually English, and says to check.
+Otherwise, when it can't tell which title is the movie it doesn't guess: it tells you and
 ejects the disc. Close the MakeMKV app first; both can't use the drive at once.
 
 Pushover keys go in ~/.pushover-api-keys (chmod 600), never in this file:
@@ -168,7 +170,7 @@ class Scan:
 def parse_info(text, device=""):
     """Turn makemkvcon's robot output into a Scan."""
     names, titles, label, messages, skipped, floor = {}, {}, "", [], [], 0
-    wanted = {8: "chapters", 9: "length", 11: "bytes", 16: "source", 27: "file"}
+    wanted = {8: "chapters", 9: "length", 11: "bytes", 16: "source", 26: "segments", 27: "file"}
     for line in text.splitlines():
         if line.startswith("DRV:"):
             drive = fields(line)
@@ -190,17 +192,34 @@ def parse_info(text, device=""):
         elif line.startswith("TINFO:"):
             number, code, _, value = fields(line)[:4]
             title = titles.setdefault(int(number), {"chapters": 0, "length": 0, "bytes": 0, "source": "",
-                                                    "file": "", "size": "", "text": ""})
+                                                    "file": "", "size": "", "text": "", "segments": "", "tracks": []})
             title["text"] += value + "\n"     # every field, to look for the main-feature marker in
             key = wanted.get(int(code))
             if key:
                 title[key] = seconds(value) if key == "length" else int(value) if key in ("chapters", "bytes") else value
         elif line.startswith("SINFO:"):
             number, _, code, _, value = fields(line)[:5]
+            if int(code) in (1, 3, 4, 5) and int(number) in titles:   # type, language, channels, codec
+                titles[int(number)]["tracks"].append(value)
             if int(code) == 19 and int(number) in titles and not titles[int(number)]["size"]:
                 titles[int(number)]["size"] = value
     name = names.get(2) or names.get(30) or names.get(32) or label or "Unknown disc"
     return Scan(name, titles, label, messages, skipped, minimum=floor)
+
+
+def language_versions(titles, number):
+    """The titles that differ from this one only in some video segments, itself included."""
+    first = titles[number]
+    if not first["tracks"] or not re.fullmatch(r"\d+\.mpls", first["source"]):
+        return [number]
+    same = [n for n, t in titles.items() if n == number or (
+        abs(t["length"] - first["length"]) <= 2 and t["chapters"] == first["chapters"]
+        and t["tracks"] == first["tracks"] and abs(t["bytes"] - first["bytes"]) <= first["bytes"] * 0.01
+        and re.fullmatch(r"\d+\.mpls", t["source"]))]
+    # The same segments in another order is how fake playlists look, so that isn't a language version.
+    if len({tuple(sorted(titles[n]["segments"].split(","))) for n in same}) < len(same):
+        return [number]
+    return same
 
 
 def choose(titles):
@@ -222,6 +241,9 @@ def choose(titles):
     movies = {n: t for n, t in movies.items() if t["chapters"] > 1} or movies
     best = max(movies, key=lambda n: movies[n]["length"])
     rivals = [n for n, t in movies.items() if n != best and t["length"] >= movies[best]["length"] * (1 - SAME_LENGTH)]
+    if rivals and set(rivals) | {best} <= set(language_versions(titles, best)):
+        pick = min(rivals + [best], key=lambda n: int(titles[n]["source"].split(".")[0]))
+        return pick, f"first of {len(rivals) + 1} nearly identical versions, probably in different languages"
     if rivals:
         return None, f"titles {', '.join(map(str, sorted([best] + rivals)))} are about the same length"
     return best, "longest title with chapters" if movies[best]["chapters"] > 1 else "longest title"
@@ -573,6 +595,8 @@ def process_disc(args, jobs):
     if destination:
         jobs.put((path, destination, old))
     warning = f" But check it: {problem}." if problem else ""
+    if args.title is None and len(language_versions(titles, number)) > 1:
+        warning += " The disc has several language versions, so check that the on-screen text is in English."
     notify(f"{name} is ripped ({os.path.getsize(path) / 1e9:.0f} GB, {took} min).{warning}{not_copied} Ready for the next disc.")
     return True
 
