@@ -13,9 +13,11 @@ and compared, while the next disc is being ripped.
   rip-discs.py /path/to/4k-Movies --once --name "Title (Year)"   # name it yourself
   rip-discs.py --test-notify                     # check that Pushover works
 
-A 4K movie takes the name of the copy already in the Plex folder, as .mkv. If
-there isn't exactly one match, it is still ripped but not copied to Plex, unless
-you give --name. Nothing in the Plex folder is ever overwritten or deleted.
+The movie is looked up on TMDB by the disc's title and running time, and the
+folder, the file and the Plex copy are named "Title (Year)" from that. If there
+is no clear match it is still ripped, under the disc's own title, but not copied
+to Plex. --name overrides the lookup. Nothing in the Plex folder is ever
+overwritten or deleted: if the movie is already there, only the copy is skipped.
 
 When it can't tell which title is the movie it doesn't guess: it tells you and
 ejects the disc. Close the MakeMKV app first; both can't use the drive at once.
@@ -23,6 +25,7 @@ ejects the disc. Close the MakeMKV app first; both can't use the drive at once.
 Pushover keys go in ~/.pushover-api-keys (chmod 600), never in this file:
   apitoken=...
   usertoken=...
+The TMDB API key goes in ~/.tmdb-api-key (chmod 600), on a line by itself.
 
 Linux only. Needs Python 3.8+ and MakeMKV, either installed normally or as the
 Flathub flatpak com.makemkv.MakeMKV.
@@ -31,6 +34,7 @@ import argparse
 import csv
 import fcntl
 import hashlib
+import json
 import mmap
 import os
 import queue
@@ -40,10 +44,13 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
 
 KEY_FILE = os.path.expanduser("~/.pushover-api-keys")
+TMDB_KEY_FILE = os.path.expanduser("~/.tmdb-api-key")
 CDROM_DRIVE_STATUS, DISC_READY = 0x5326, 4
 CDROM_LOCKDOOR, CDROMEJECT = 0x5329, 0x5309
 FLATPAK_APP = "com.makemkv.MakeMKV"
@@ -51,7 +58,6 @@ MIN_SECONDS = 45 * 60       # shorter titles are extras
 SAME_LENGTH = 0.02          # titles this close in length could each be the movie
 MAX_LONG_TITLES = 10        # more unmarked titles than this that are movie-length: likely fake playlists
 SPARE_BYTES = 10 * 10**9
-VIDEO_TYPES = (".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts")
 CHUNK = 8 * 1024 * 1024
 
 
@@ -296,25 +302,83 @@ def rip(args, minimum, number, title, folder):
     return files[0], f"{errors} error message(s), see {log_path}" if errors else ""
 
 
-def match_key(name):
-    """A movie name without case, punctuation, year or 4K, for comparing names."""
-    name = re.sub(r"\s*\(\d{4}\)\s*$", "", name.replace("_", " "))
-    name = re.sub(r"\b(4k|uhd|ultra hd|blu-?ray)\b", " ", name, flags=re.I)
-    return re.sub(r"[\W_]+", "", name.replace("&", "and")).lower()
+def words(name):
+    """The words of a movie name, without case, accents, punctuation, year or 4K, for comparing names."""
+    name = unicodedata.normalize("NFKD", name.replace("_", " ").replace("&", " and "))
+    name = "".join(c for c in name if not unicodedata.combining(c))
+    name = re.sub(r"\s*\(\d{4}\)\s*$", "", name)
+    name = re.sub(r"\b(4k|uhd|ultra hd|blu-?ray|dis[ck] ?\d+)\b", " ", name, flags=re.I)
+    return re.findall(r"\w+", re.sub(r"['\u2019\u00b7]", "", name).lower())
 
 
-def plex_name(folder, names):
-    """Find the movie already in folder for this disc. Returns (name or None, why not)."""
-    parts = [os.path.splitext(f) for f in os.listdir(folder) if not f.startswith(".")]
-    # Without a year, only a video file counts: other names could be anything.
-    stems = {stem for stem, ext in parts if re.search(r"\(\d{4}\)$", stem) or ext.lower() in VIDEO_TYPES}
-    for wanted in filter(None, map(match_key, names)):
-        matches = sorted(stem for stem in stems if match_key(stem) == wanted)
-        if len(matches) == 1:
-            return matches[0], ""
-        if matches:
-            return None, f"it could be any of: {', '.join(matches)}"
-    return None, "no movie by that name is in the Plex folder"
+def tmdb(path, **query):
+    """Ask TMDB for something. Raises OSError, ValueError or KeyError."""
+    with open(TMDB_KEY_FILE, encoding="utf-8") as f:
+        key = f.read().strip()
+    headers = {"Accept": "application/json"}
+    if key.startswith("eyJ"):       # a read access token rather than an API key
+        headers["Authorization"] = "Bearer " + key
+    else:
+        query["api_key"] = key
+    url = f"https://api.themoviedb.org/3/{path}?{urllib.parse.urlencode(query)}"
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=15) as reply:
+        return json.load(reply)
+
+
+def best_known(movies):
+    """The only movie, or the one far better known than the rest, else None."""
+    ranked = sorted(movies, key=lambda m: m["votes"], reverse=True)
+    if len(ranked) > 1 and ranked[0]["votes"] < 10 * max(ranked[1]["votes"], 5):
+        return None
+    return ranked[0] if ranked else None
+
+
+def pick_movie(wanted, length, movies):
+    """Choose the movie that fits the disc's title words and length in seconds, or None."""
+    def off(movie):
+        return length - movie["runtime"] * 60
+    same = [m for m in movies if "".join(wanted) in ["".join(words(t)) for t in m["titles"]]]
+    fits = [m for m in same if abs(off(m)) <= 180]
+    if fits:
+        return best_known(fits)
+    # A longer cut: only if no other well-known movie has the same title.
+    known = [m for m in same if m["votes"] >= 50]
+    if len(known) == 1 and 0 < off(known[0]) <= known[0]["runtime"] * 60 * 0.35:
+        return known[0]
+    # Discs may add or drop words, like "Marvel's The Avengers". The length has to fit closely.
+    if not same:
+        return best_known([m for m in movies if m["votes"] >= 50 and abs(off(m)) <= 120 and any(
+            set(wanted) <= set(words(t)) or set(words(t)) <= set(wanted) for t in m["titles"] if words(t))])
+    return None
+
+
+def find_movie(names, length):
+    """Look a disc up on TMDB. Returns ("Title (Year)" or None, why not)."""
+    tried = []
+    try:
+        for name in names:
+            wanted = words(name)
+            if not wanted or wanted in tried:
+                continue
+            tried.append(wanted)
+            movies = []
+            for hit in tmdb("search/movie", query=" ".join(wanted), include_adult="false")["results"]:
+                if re.match(r"\d{4}", hit.get("release_date") or ""):
+                    movies.append({"titles": [hit["title"], hit["original_title"]], "votes": hit["vote_count"],
+                                   "year": hit["release_date"][:4],
+                                   "runtime": tmdb(f"movie/{hit['id']}").get("runtime") or 0})
+            movie = pick_movie(wanted, length, [m for m in movies if m["runtime"]])
+            if movie:
+                title = re.sub(r"\s*:\s+", " - ", movie["titles"][0])
+                title = re.sub(r"\s+", " ", re.sub(r'[\\/:*?"<>|\x00-\x1f]', " ", title)).strip(" .")
+                if title:
+                    return f"{title} ({movie['year']})", ""
+    except urllib.error.HTTPError as e:
+        return None, f"TMDB answered with error {e.code}"
+    except (OSError, ValueError, KeyError) as e:
+        # Only the kind of error: the details could include the key.
+        return None, f"the TMDB lookup failed ({type(e).__name__})"
+    return None, "TMDB has no clear match for its title and length"
 
 
 def server_hash(path):
@@ -401,29 +465,34 @@ def process_disc(args, jobs):
         return False
     title = titles[number]
     say(f"{disc}: {describe(number, title)} ({reason})")
+    movie, why = (args.name, "") if args.name else find_movie([disc, found.label], title["length"])
+    say(f"This is {movie}" if movie else f"Using the disc's own title: {why}")
     destination, not_copied = None, ""
+    if not title["size"].startswith("3840x"):
+        say("Not 4K, so it won't be copied to the Plex folder")
+    elif movie:
+        destination = os.path.join(args.destination, movie + ".mkv")
+        if taken(destination):
+            why, destination = f"{taken(destination)} already exists", None
     if title["size"].startswith("3840x"):
-        movie, why = (args.name, "") if args.name else plex_name(args.destination, [disc, found.label])
-        if movie:
-            destination = os.path.join(args.destination, movie + ".mkv")
-            if taken(destination):
-                notify(f"{disc}: not ripped, {taken(destination)} already exists.")
-                return False
+        if destination:
             say(f"Will be copied to {destination}")
         else:
             not_copied = f" Not copied to Plex: {why}."
             say(f"Ripping it anyway.{not_copied}")
-    else:
-        say("Not 4K, so it won't be copied to the Plex folder")
     if shutil.disk_usage(args.work_dir).free < title["bytes"] + SPARE_BYTES:
         notify(f"{disc}: not ripped, {args.work_dir} is too full.")
         return False
-    name = unused(folder_name(disc, title), args.work_dir)
+    name = unused(folder_name(movie or disc, title), args.work_dir)
     started = time.monotonic()
     path, problem = rip(args, minimum, number, title, os.path.join(args.work_dir, name))
     if not path:
         notify(f"{name}: RIP FAILED. {problem}")
         return False
+    if movie:
+        named = os.path.join(os.path.dirname(path), movie + ".mkv")
+        os.rename(path, named)
+        path = named
     took = int((time.monotonic() - started) / 60)
     if destination:
         jobs.put((path, destination))
@@ -438,7 +507,7 @@ def parse_args():
     parser.add_argument("--work-dir", default="~/Videos/ripping", help="folder to rip to; rips stay there (default: %(default)s)")
     parser.add_argument("--device", default="/dev/sr0", help="disc drive (default: %(default)s)")
     parser.add_argument("--title", type=int, metavar="N", help="rip this title number; only with --once")
-    parser.add_argument("--name", metavar="TITLE", help='name for the Plex copy, as "Title (Year)"; only with --once')
+    parser.add_argument("--name", metavar="TITLE", help='name the movie yourself, as "Title (Year)"; only with --once')
     parser.add_argument("--once", action="store_true", help="stop after one disc")
     parser.add_argument("--no-eject", action="store_true", help="leave the disc in; only with --once")
     parser.add_argument("--list", action="store_true", help="show the disc's titles, then exit")
@@ -476,6 +545,9 @@ def main():
             return
         number, reason = choose(titles)
         print(f"Would rip title {number}: {reason}" if number is not None else f"Would not guess: {reason}")
+        if number is not None:
+            movie, why = find_movie([disc, found.label], titles[number]["length"])
+            print(f"Would name it {movie}" if movie else f"Would use the disc's own title: {why}")
         return
 
     jobs, failures, ok = queue.Queue(), [], True
