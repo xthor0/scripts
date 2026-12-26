@@ -443,7 +443,7 @@ def main():
     args = parse_args()
     if args.test_notify:
         sys.exit(0 if notify("Test message: Pushover is working.") else 1)
-    if subprocess.run(["pgrep", "-x", "makemkv|makemkvcon"], stdout=subprocess.DEVNULL).returncode == 0:
+    if subprocess.run(["pgrep", "-r", "D,R,S,T,t,I", "-x", "makemkv|makemkvcon"], stdout=subprocess.DEVNULL).returncode == 0:
         sys.exit("MakeMKV is already running. Let it finish and close it first.")
     os.makedirs(args.work_dir, exist_ok=True)
     if args.list:
