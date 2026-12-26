@@ -14,8 +14,8 @@ and compared, while the next disc is being ripped.
   rip-discs.py --test-notify                     # check that Pushover works
 
 A 4K movie takes the name of the copy already in the Plex folder, as .mkv. If
-there isn't exactly one match, it isn't ripped until you give --name. Nothing in
-the Plex folder is ever overwritten or deleted.
+there isn't exactly one match, it is still ripped but not copied to Plex, unless
+you give --name. Nothing in the Plex folder is ever overwritten or deleted.
 
 When it can't tell which title is the movie it doesn't guess: it tells you and
 ejects the disc. Close the MakeMKV app first; both can't use the drive at once.
@@ -401,17 +401,18 @@ def process_disc(args, jobs):
         return False
     title = titles[number]
     say(f"{disc}: {describe(number, title)} ({reason})")
-    destination = None
+    destination, not_copied = None, ""
     if title["size"].startswith("3840x"):
         movie, why = (args.name, "") if args.name else plex_name(args.destination, [disc, found.label])
-        if not movie:
-            notify(f"{disc}: not ripped, {why}. Run with --once --name \"Title (Year)\".")
-            return False
-        destination = os.path.join(args.destination, movie + ".mkv")
-        if taken(destination):
-            notify(f"{disc}: not ripped, {taken(destination)} already exists.")
-            return False
-        say(f"Will be copied to {destination}")
+        if movie:
+            destination = os.path.join(args.destination, movie + ".mkv")
+            if taken(destination):
+                notify(f"{disc}: not ripped, {taken(destination)} already exists.")
+                return False
+            say(f"Will be copied to {destination}")
+        else:
+            not_copied = f" Not copied to Plex: {why}."
+            say(f"Ripping it anyway.{not_copied}")
     else:
         say("Not 4K, so it won't be copied to the Plex folder")
     if shutil.disk_usage(args.work_dir).free < title["bytes"] + SPARE_BYTES:
@@ -427,7 +428,7 @@ def process_disc(args, jobs):
     if destination:
         jobs.put((path, destination))
     warning = f" But check it: {problem}." if problem else ""
-    notify(f"{name} is ripped ({os.path.getsize(path) / 1e9:.0f} GB, {took} min).{warning} Ready for the next disc.")
+    notify(f"{name} is ripped ({os.path.getsize(path) / 1e9:.0f} GB, {took} min).{warning}{not_copied} Ready for the next disc.")
     return True
 
 
