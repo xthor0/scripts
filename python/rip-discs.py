@@ -51,6 +51,7 @@ MIN_SECONDS = 45 * 60       # shorter titles are extras
 SAME_LENGTH = 0.02          # titles this close in length could each be the movie
 MAX_LONG_TITLES = 10        # more unmarked titles than this that are movie-length: likely fake playlists
 SPARE_BYTES = 10 * 10**9
+VIDEO_TYPES = (".mkv", ".mp4", ".m4v", ".avi", ".mov", ".ts", ".m2ts")
 CHUNK = 8 * 1024 * 1024
 
 
@@ -83,7 +84,22 @@ def disc_ready(device):
         os.close(fd)
 
 
+def unmount(device):
+    """Unmount the disc if the desktop auto-mounted it; a mounted disc can't be ejected."""
+    try:
+        with open("/proc/mounts", encoding="utf-8") as f:
+            if os.path.realpath(device) not in [line.split()[0] for line in f]:
+                return
+        result = subprocess.run(["udisksctl", "unmount", "--no-user-interaction", "-b", device], timeout=30,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if result.returncode:
+            say("Couldn't unmount the disc: " + result.stdout.decode("utf-8", "replace").strip())
+    except (OSError, subprocess.TimeoutExpired) as e:
+        say(f"Couldn't unmount the disc: {e}")
+
+
 def eject(device):
+    unmount(device)
     try:
         fd = os.open(device, os.O_RDONLY | os.O_NONBLOCK)
         try:
@@ -288,9 +304,10 @@ def match_key(name):
 
 
 def plex_name(folder, names):
-    """Find the "Title (Year)" already in folder for this disc. Returns (name or None, why not)."""
-    stems = {os.path.splitext(f)[0] for f in os.listdir(folder) if not f.startswith(".")}
-    stems = {stem for stem in stems if re.search(r"\(\d{4}\)$", stem)}
+    """Find the movie already in folder for this disc. Returns (name or None, why not)."""
+    parts = [os.path.splitext(f) for f in os.listdir(folder) if not f.startswith(".")]
+    # Without a year, only a video file counts: other names could be anything.
+    stems = {stem for stem, ext in parts if re.search(r"\(\d{4}\)$", stem) or ext.lower() in VIDEO_TYPES}
     for wanted in filter(None, map(match_key, names)):
         matches = sorted(stem for stem in stems if match_key(stem) == wanted)
         if len(matches) == 1:
